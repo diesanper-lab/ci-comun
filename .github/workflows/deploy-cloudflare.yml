@@ -1,0 +1,127 @@
+name: deploy-cloudflare
+# Despliegue a Cloudflare Workers o Pages desde main, con credenciales de Google Secret Manager por
+# WIF (nunca secretos de GitHub). Corre en el runner deploy, que solo acepta workflows de main.
+# Uso (en .github/workflows/deploy.yml del proyecto, que es el que autoriza el WIF):
+#   on: { push: { branches: [main] } }
+#   jobs:
+#     deploy:
+#       uses: diesanper-lab/ci-comun/.github/workflows/deploy-cloudflare.yml@<sha>
+#       permissions: { contents: read, id-token: write }
+#       with:
+#         proveedor: ${{ vars.WIF_PROVIDER }}
+#         proyecto-gsm: ${{ vars.GSM_PROJECT }}
+#         secretos: "CLOUDFLARE_API_TOKEN=<proyecto>__CLOUDFLARE_API_TOKEN\nCLOUDFLARE_ACCOUNT_ID=<proyecto>__CLOUDFLARE_ACCOUNT_ID"
+#         build: pnpm build
+#         desplegar: npx --yes wrangler@4 pages deploy dist --project-name=<proyecto> --branch=main
+#         salud: https://<proyecto>.example/api/health
+on:
+  workflow_call:
+    inputs:
+      proveedor:
+        description: Proveedor WIF (projects/N/locations/global/workloadIdentityPools/github/providers/X)
+        type: string
+        required: true
+      proyecto-gsm:
+        description: Proyecto de Google del Secret Manager
+        type: string
+        required: true
+      secretos:
+        description: Líneas VAR=nombre-del-secreto en GSM
+        type: string
+        required: true
+      build:
+        type: string
+        default: pnpm build
+      desplegar:
+        description: Orden de despliegue (wrangler deploy o pages deploy)
+        type: string
+        required: true
+      salud:
+        description: URL de salud que incluye el commit servido
+        type: string
+        required: true
+      volver:
+        description: Orden de vuelta atrás si la salud falla (vacía en Pages)
+        type: string
+        default: npx --yes wrangler@4 rollback --yes --message "salud fallida en Actions"
+      node:
+        type: string
+        default: "24"
+      runs-on:
+        type: string
+        default: '["self-hosted","deploy"]'
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: deploy-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node }}
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - name: Build
+        env:
+          BUILD: ${{ inputs.build }}
+        run: bash -c "$BUILD"
+      # Las credenciales, después del build: el código del proyecto ya no corre con ellas en el entorno
+      # salvo en «Desplegar». Mismos pasos que credenciales-gsm/ (aquí en línea para que todo vaya
+      # fijado por el SHA con que el proyecto llama a este workflow).
+      - name: gcloud en la carpeta temporal del job
+        run: echo "CLOUDSDK_CONFIG=$RUNNER_TEMP/gcloud" >> "$GITHUB_ENV"
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ inputs.proveedor }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Leer secretos de Google Secret Manager
+        env:
+          PROYECTO: ${{ inputs.proyecto-gsm }}
+          SECRETOS: ${{ inputs.secretos }}
+        run: |
+          set -euo pipefail
+          while IFS='=' read -r var nombre; do
+            [ -n "$var" ] || continue
+            [[ $var =~ ^[A-Z_][A-Z0-9_]*$ ]] || { echo "::error::Nombre de variable no válido: $var"; exit 1; }
+            valor=$(gcloud secrets versions access latest --secret="$nombre" --project="$PROYECTO")
+            echo "::add-mask::$valor"
+            d=$(openssl rand -hex 8)
+            { echo "$var<<$d"; printf '%s\n' "$valor"; echo "$d"; } >> "$GITHUB_ENV"
+            echo "$var: leído de $nombre"
+          done <<< "$SECRETOS"
+      - name: Desplegar
+        env:
+          DESPLEGAR: ${{ inputs.desplegar }}
+        run: bash -c "$DESPLEGAR"
+      - name: Salud con este commit
+        id: salud
+        env:
+          SALUD: ${{ inputs.salud }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          corto=${SHA:0:7}
+          for i in $(seq 1 30); do
+            cuerpo=$(curl -fsS --max-time 15 -H 'Cache-Control: no-cache' "$SALUD" 2>/dev/null)
+            case "$cuerpo" in *"$corto"*) echo "Salud con $corto"; exit 0 ;; esac
+            sleep 10
+          done
+          echo "::error::$SALUD no sirve $corto tras desplegar"; exit 1
+      - name: Volver a la versión anterior
+        if: failure() && steps.salud.conclusion == 'failure' && inputs.volver != ''
+        env:
+          VOLVER: ${{ inputs.volver }}
+        run: bash -c "$VOLVER"
+      - name: Borrar credenciales del job
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/gcloud" "${GOOGLE_APPLICATION_CREDENTIALS:-/nonexistent}" 2>/dev/null || true

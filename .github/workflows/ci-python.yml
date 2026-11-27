@@ -1,0 +1,44 @@
+name: ci-python
+# CI de un proyecto Python con uv. Uso:
+#   uses: diesanper-lab/ci-comun/.github/workflows/ci-python.yml@<sha>
+#   with: { comandos: "uv run ruff check .\nuv run pytest" }
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        type: string
+        default: '["self-hosted","ci"]'
+      python:
+        type: string
+        default: "3.12"
+      comandos:
+        type: string
+        default: |
+          uv run ruff check .
+          uv run pytest
+      timeout:
+        type: number
+        default: 20
+permissions:
+  contents: read
+jobs:
+  ci:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: ${{ inputs.python }}
+      - run: uv sync --frozen --all-extras
+      - name: CI del proyecto
+        env:
+          COMANDOS: ${{ inputs.comandos }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r c; do
+            [ -n "$c" ] || continue
+            echo "::group::$c"; bash -c "$c"; echo "::endgroup::"
+          done <<< "$COMANDOS"

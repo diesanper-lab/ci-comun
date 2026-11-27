@@ -1,0 +1,41 @@
+name: credenciales-gsm
+description: >-
+  OIDC de GitHub → WIF de Google → lee de Secret Manager los secretos pedidos y los exporta
+  enmascarados al entorno del job. El job necesita permissions id-token: write. El WIF solo
+  responde a refs/heads/main y a los workflows de despliegue permitidos.
+inputs:
+  proveedor:
+    description: Proveedor WIF completo
+    required: true
+  proyecto:
+    description: Proyecto de Google del Secret Manager
+    required: true
+  secretos:
+    description: Líneas VAR=nombre-del-secreto
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: gcloud en la carpeta temporal del job
+      shell: bash
+      run: echo "CLOUDSDK_CONFIG=$RUNNER_TEMP/gcloud" >> "$GITHUB_ENV"
+    - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+      with:
+        workload_identity_provider: ${{ inputs.proveedor }}
+    - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+    - name: Leer secretos
+      shell: bash
+      env:
+        PROYECTO: ${{ inputs.proyecto }}
+        SECRETOS: ${{ inputs.secretos }}
+      run: |
+        set -euo pipefail
+        while IFS='=' read -r var nombre; do
+          [ -n "$var" ] || continue
+          [[ $var =~ ^[A-Z_][A-Z0-9_]*$ ]] || { echo "::error::Nombre de variable no válido: $var"; exit 1; }
+          valor=$(gcloud secrets versions access latest --secret="$nombre" --project="$PROYECTO")
+          echo "::add-mask::$valor"
+          d=$(openssl rand -hex 8)
+          { echo "$var<<$d"; printf '%s\n' "$valor"; echo "$d"; } >> "$GITHUB_ENV"
+          echo "$var: leído de $nombre"
+        done <<< "$SECRETOS"
