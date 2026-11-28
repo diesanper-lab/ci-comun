@@ -398,15 +398,17 @@ jobs:
         run: |
           glibc="$(ldd --version 2>/dev/null | head -n1 | awk '{print $NF}')"
           lock="$(sha256sum "$LOCKFILE" 2>/dev/null | cut -c1-20)"
-          echo "so=$RUNNER_OS-$RUNNER_ARCH-glibc${glibc:-na}-node$NODE_V" >> "$GITHUB_OUTPUT"
-          echo "lock=${lock:-sin-lockfile}" >> "$GITHUB_OUTPUT"
-          echo "store=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
           case "$CACHE" in
             si) usar=true ;; no) usar=false ;;
             auto) if [ "$ENTORNO_RUNNER" = github-hosted ]; then usar=true; else usar=false; fi ;;
             *) echo "::error::cache: auto, si o no (no «$CACHE»)"; exit 1 ;;
           esac
-          echo "usar=$usar" >> "$GITHUB_OUTPUT"
+          {
+            echo "so=$RUNNER_OS-$RUNNER_ARCH-glibc${glibc:-na}-node$NODE_V"
+            echo "lock=${lock:-sin-lockfile}"
+            echo "store=$(pnpm store path --silent)"
+            echo "usar=$usar"
+          } >> "$GITHUB_OUTPUT"
       - &cache-store
         name: Caché del store de pnpm
         if: steps.clave.outputs.usar == 'true'
