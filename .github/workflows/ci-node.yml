@@ -1,9 +1,36 @@
 name: ci-node
-# CI de un proyecto Node con pnpm. Uso:
+# CI de un proyecto Node con pnpm (v2): solo lo afectado, borrador rápido, fallar pronto y caché.
+#
+# Uso (el caller decide los eventos; ready_for_review hace falta para el modo borrador):
+#   on:
+#     pull_request:
+#       types: [opened, synchronize, reopened, ready_for_review]
+#     push:
+#       branches: [main]
+#     merge_group:
 #   jobs:
 #     ci:
 #       uses: diesanper-lab/ci-comun/.github/workflows/ci-node.yml@<sha>
-#       with: { comandos: "pnpm check" }
+#       with:
+#         lint: pnpm lint
+#         tipos: pnpm typecheck
+#         unitarios: pnpm exec vitest run --passWithNoTests ${CI_BASE:+--changed $CI_BASE}
+#         build: pnpm build
+#         e2e: pnpm test:e2e
+#         chromium: true
+#         rutas: |
+#           e2e: src/** e2e/**
+#
+# Qué corre:
+#   - PR en borrador: lint, tipos y unitarios (de lo afectado). build y e2e, al marcarlo listo.
+#   - PR listo: todo lo afectado. e2e solo si lint y tipos pasan.
+#   - main, merge_group, workflow_dispatch, schedule: todo, siempre.
+#   - «Afectado» es conservador: lockfile, package.json, configuración, .github, migraciones,
+#     esquema o lo que diga `compartido` → todo. El resumen del run dice qué se saltó y por qué.
+#   - Los comandos ven CI_ALCANCE (afectado|todo), CI_BASE (la base del PR si solo va lo afectado;
+#     vacío si va todo) y CI_CAMBIADOS (fichero con las rutas cambiadas, una por línea).
+#   - `comandos` es la entrada de v1: corre en todos los modos, sin optimizar nada.
+# El job final se llama «resultado» y solo es verde si lo que tocaba correr está en verde.
 on:
   workflow_call:
     inputs:
@@ -15,18 +42,70 @@ on:
         description: Versión de Node
         type: string
         default: "24"
-      comandos:
-        description: Comandos de CI, uno por línea (después de pnpm install)
+      lint:
+        description: Comandos de lint, uno por línea
         type: string
-        default: pnpm check
+        default: ""
+      tipos:
+        description: Comandos de tipos, uno por línea
+        type: string
+        default: ""
+      unitarios:
+        description: Tests unitarios, uno por línea (con CI_BASE, solo los afectados)
+        type: string
+        default: ""
+      build:
+        description: Build (solo con la CI completa)
+        type: string
+        default: ""
+      e2e:
+        description: e2e (solo con la CI completa y si lint y tipos pasan)
+        type: string
+        default: ""
+      comandos:
+        description: v1, todos los comandos en un job, en todos los modos
+        type: string
+        default: ""
+      rutas:
+        description: "Líneas «job: glob…», desde la raíz del repo: el job solo corre si cambia algo de sus rutas"
+        type: string
+        default: ""
+      compartido:
+        description: Globs que, si cambian, obligan a correr todo (además de los de serie)
+        type: string
+        default: ""
+      todo-si:
+        description: Sustituye la lista de serie de globs que obligan a correr todo
+        type: string
+        default: ""
+      borrador:
+        description: "Con el PR en borrador, solo lint, tipos y unitarios (false con la cola de Eywa: README)"
+        type: boolean
+        default: true
+      cache:
+        description: "Caché de Actions del store de pnpm y de Chromium: auto (solo en GitHub hosted), si o no"
+        type: string
+        default: auto
+      cache-build:
+        description: Carpetas de caché del build, una por línea y desde la raíz del repo (apps/web/.next/cache…)
+        type: string
+        default: ""
+      lockfile:
+        description: Lockfile que da la clave de las cachés, dentro de directorio
+        type: string
+        default: pnpm-lock.yaml
       chromium:
-        description: Bajar el Chromium de Playwright sin root (las librerías ya están en el runner)
+        description: Bajar Chromium para los e2e (las librerías del sistema ya están en el runner)
         type: boolean
         default: false
+      chromium-orden:
+        description: Orden que baja Chromium
+        type: string
+        default: pnpm exec playwright install chromium
       instalar:
         description: Orden de instalación
         type: string
-        default: pnpm install --frozen-lockfile
+        default: pnpm install --frozen-lockfile --prefer-offline
       entorno:
         description: Variables para los comandos, una por línea (VAR=valor; sin secretos)
         type: string
@@ -36,27 +115,289 @@ on:
         type: string
         default: "."
       timeout:
+        description: Minutos por job
         type: number
         default: 30
+    outputs:
+      modo:
+        description: borrador o completa
+        value: ${{ jobs.afectado.outputs.modo }}
+      todo:
+        description: true si corrió todo, false si solo lo afectado
+        value: ${{ jobs.afectado.outputs.todo }}
+
 permissions:
   contents: read
+
+# Por PR, carpeta, versión y runner: un push nuevo cancela la CI vieja del PR. Fuera de un PR el grupo
+# es el commit: en main cada commit tiene su CI y no se cancela ni se encola nada.
+concurrency:
+  group: ci-comun-node-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}-${{ inputs.directorio }}-${{ inputs.node }}-${{ inputs.runs-on }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  ci:
+  afectado:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    outputs:
+      modo: ${{ steps.d.outputs.modo }}
+      todo: ${{ steps.d.outputs.todo }}
+      base: ${{ steps.d.outputs.base }}
+      lint: ${{ steps.d.outputs.lint }}
+      tipos: ${{ steps.d.outputs.tipos }}
+      unitarios: ${{ steps.d.outputs.unitarios }}
+      build: ${{ steps.d.outputs.build }}
+      e2e: ${{ steps.d.outputs.e2e }}
+      comandos: ${{ steps.d.outputs.comandos }}
+    steps:
+      # El commit de fusión del PR y su padre: HEAD^1 es la base y el diff, lo que trae el PR.
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # Node para afectado.mjs: un runner de Python no tiene por qué tenerlo en el PATH.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Qué corre
+        id: d
+        env:
+          AFECTADO_MAIN: "1"
+          EVENTO: ${{ github.event_name }}
+          FORK: ${{ github.event.pull_request.head.repo.fork == true }}
+          ENTORNO_RUNNER: ${{ runner.environment }}
+          BORRADOR: ${{ github.event.pull_request.draft == true }}
+          USAR_BORRADOR: ${{ inputs.borrador }}
+          RUTAS: ${{ inputs.rutas }}
+          COMPARTIDO: ${{ inputs.compartido }}
+          TODO_SI: ${{ inputs.todo-si }}
+          CMD_LINT: ${{ inputs.lint }}
+          CMD_TIPOS: ${{ inputs.tipos }}
+          CMD_UNITARIOS: ${{ inputs.unitarios }}
+          CMD_BUILD: ${{ inputs.build }}
+          CMD_E2E: ${{ inputs.e2e }}
+          CMD_COMANDOS: ${{ inputs.comandos }}
+        run: |
+          node --input-type=module - <<'AFECTADO_JS'
+          // >>> afectado.mjs (lo escribe scripts/incrustar.mjs: no editar aquí)
+          // afectado: decide qué jobs de CI corren según el evento, el borrador y las rutas cambiadas.
+          //
+          // Fuente única. Va incrustado en ci-node.yml y ci-python.yml (scripts/incrustar.mjs) y lo usa
+          // también la acción afectado/action.yml. Sin dependencias: solo node: y git.
+          //
+          // Regla conservadora: si no se puede saber qué cambió, o cambia algo compartido (lockfile,
+          // configuración, esquema, librerías comunes), corre todo. En main, la cola y a mano, siempre todo.
+
+          /** Los jobs que conoce ci-comun, en el orden en que se enseñan. */
+          export const JOBS = ['lint', 'tipos', 'unitarios', 'build', 'e2e', 'comandos'];
+
+          /** Lo que solo corre con la CI completa (PR listo, main o la cola), nunca en borrador. */
+          export const SOLO_COMPLETA = new Set(['build', 'e2e']);
+
+          /** Lo que obliga a correr todo si cambia. Patrones sin «/» valen a cualquier profundidad. */
+          export const TODO_SI = [
+            'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'uv.lock', 'poetry.lock', 'requirements*.txt',
+            'package.json', 'pnpm-workspace.yaml', 'pyproject.toml', '.npmrc', '.nvmrc', '.node-version',
+            '.python-version', 'tsconfig*.json', '*.config.{js,cjs,mjs,ts,cts,mts}', '.github/**',
+            '**/migrations/**', '**/schema.{sql,prisma,graphql}', '*.config.json', 'turbo.json', 'nx.json',
+            'Dockerfile*',
+          ];
+
+          /** Más de esto, todo: un diff así no es «un PR pequeño» y listar rutas no ahorra nada. */
+          export const MAX_CAMBIADOS = 1000;
+
+          /**
+           * Glob a RegExp: `**` cualquier cosa (también «/»), `*` y `?` sin «/», `{a,b}` alternativas.
+           * Como en .gitignore: sin «/» (salvo uno final) vale a cualquier profundidad, una «/» inicial ancla
+           * a la raíz, y un nombre sin comodines vale también por la carpeta entera (`src` = `src/**`).
+           * `[…]` y `!` no se admiten: fallan, para que un patrón mal entendido no salte un job en silencio.
+           */
+          export function globARegExp(glob) {
+            let g = glob.trim().replace(/^\.\//, '');
+            if (/[[\]!]/.test(g)) throw new Error(`glob no admitido «${glob}»: sin [ ] ni ! (usa {a,b})`);
+            const anclado = g.startsWith('/');
+            g = g.replace(/^\/+/, '');
+            const carpeta = !/[*?{]/.test(g) && !g.endsWith('/');
+            if (!anclado && !g.replace(/\/$/, '').includes('/')) g = `**/${g}`;
+            if (g.endsWith('/')) g += '**';
+            let re = '';
+            let llaves = 0;
+            for (let i = 0; i < g.length; i++) {
+              const c = g[i];
+              if (c === '*') {
+                if (g[i + 1] === '*') {
+                  i++;
+                  // «**/» también vale por cero carpetas.
+                  if (g[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*';
+                } else re += '[^/]*';
+              } else if (c === '?') re += '[^/]';
+              else if (c === '{') { llaves++; re += '(?:'; }
+              else if (c === '}' && llaves) { llaves--; re += ')'; }
+              else if (c === ',' && llaves) re += '|';
+              else re += c.replace(/[.+^$()|[\]\\]/g, '\\$&');
+            }
+            return new RegExp(carpeta ? `^${re}(?:/.*)?$` : `^${re}$`);
+          }
+
+          /** Patrones de una entrada: separados por espacios o líneas; «#» empieza un comentario. */
+          export function patrones(texto) {
+            return String(texto ?? '').split('\n').map(l => l.replace(/#.*/, '')).join(' ').split(/\s+/).filter(Boolean);
+          }
+
+          /** `rutas`: líneas «job: glob glob…». Un job sin línea corre con cualquier cambio. */
+          export function leerRutas(texto) {
+            const rutas = {};
+            for (const linea of String(texto ?? '').split('\n')) {
+              const l = linea.replace(/#.*/, '').trim();
+              if (!l) continue;
+              const m = /^([a-z0-9]+)\s*:\s*(.*)$/.exec(l);
+              if (!m || !JOBS.includes(m[1])) throw new Error(`rutas: línea no válida «${l}» (job: glob…; jobs: ${JOBS.join(', ')})`);
+              rutas[m[1]] = [...(rutas[m[1]] ?? []), ...patrones(m[2])];
+            }
+            return rutas;
+          }
+
+          const coincide = (ficheros, globs) => {
+            const res = globs.map(globARegExp);
+            return ficheros.find(f => res.some(r => r.test(f))) ?? null;
+          };
+
+          /**
+           * La decisión, sin efectos. `cambiados` es null si no se pudo calcular el diff.
+           * @returns {{ modo: 'borrador'|'completa', todo: boolean, motivo: string,
+           *   jobs: Record<string, { corre: boolean, motivo: string }> }}
+           */
+          export function decidir({ evento, borrador = false, usarBorrador = true, comandos = {}, rutas = {}, todoSi = TODO_SI, cambiados = null }) {
+            if (evento === 'pull_request_target') throw new Error('ci-comun no admite pull_request_target: el checkout no es el commit de fusión del PR');
+            const enPr = evento === 'pull_request';
+            const modo = enPr && borrador && usarBorrador ? 'borrador' : 'completa';
+            let todo = true;
+            let motivo;
+            if (!enPr) motivo = `evento ${evento}: main, la cola o a mano corren siempre todo`;
+            else if (cambiados === null) motivo = 'no se pudo calcular el diff del PR: todo, por si acaso';
+            else if (!cambiados.length) motivo = 'el PR no cambia ficheros: todo, por si acaso';
+            else if (cambiados.length > MAX_CAMBIADOS) motivo = `${cambiados.length} ficheros cambiados (más de ${MAX_CAMBIADOS}): todo`;
+            else {
+              const compartido = coincide(cambiados, todoSi);
+              if (compartido) motivo = `cambia ${compartido} (compartido): todo`;
+              else { todo = false; motivo = `${cambiados.length} ${cambiados.length === 1 ? 'fichero cambiado' : 'ficheros cambiados'}: solo lo afectado`; }
+            }
+            const jobs = {};
+            for (const job of JOBS) {
+              if (!String(comandos[job] ?? '').trim()) { jobs[job] = { corre: false, motivo: 'sin comandos' }; continue; }
+              if (modo === 'borrador' && SOLO_COMPLETA.has(job)) { jobs[job] = { corre: false, motivo: 'PR en borrador: corre al marcarlo listo' }; continue; }
+              if (todo || !rutas[job]) { jobs[job] = { corre: true, motivo: todo ? 'todo' : 'sin rutas propias: cualquier cambio le afecta' }; continue; }
+              const f = coincide(cambiados, rutas[job]);
+              jobs[job] = f ? { corre: true, motivo: `le afecta ${f}` } : { corre: false, motivo: `ningún cambio en sus rutas (${rutas[job].join(' ')})` };
+            }
+            return { modo, todo, motivo, jobs };
+          }
+
+          /** Sin caracteres de control: un nombre de fichero no puede meter comandos de workflow (`::…`). */
+          export const limpio = s => String(s).replace(/[\u0000-\u001f\u007f]/g, '?');
+
+          /** El resumen del run: qué corre, qué se salta y por qué. */
+          export function resumen(d, cambiados) {
+            const filas = JOBS.filter(j => d.jobs[j].motivo !== 'sin comandos')
+              .map(j => `| ${j} | ${d.jobs[j].corre ? 'corre' : '**se salta**'} | ${limpio(d.jobs[j].motivo)} |`);
+            const saltados = JOBS.filter(j => !d.jobs[j].corre && d.jobs[j].motivo !== 'sin comandos');
+            return [
+              `### ci-comun: ${d.modo === 'borrador' ? 'PR en borrador (solo lo rápido)' : 'CI completa'}${d.todo ? '' : ', solo lo afectado'}`,
+              '',
+              limpio(d.motivo),
+              '',
+              '| Job | | Por qué |', '|---|---|---|', ...filas,
+              '',
+              saltados.length ? `Se salta: ${saltados.join(', ')}.` : 'No se salta nada.',
+              d.modo === 'borrador' ? '\nLa CI completa corre al marcar el PR como listo (ready_for_review), y siempre en main y en la cola.' : '',
+              cambiados?.length && !d.todo ? `\n<details><summary>${cambiados.length} ficheros cambiados</summary>\n\n${cambiados.slice(0, 200).map(f => `- \`${limpio(f)}\``).join('\n')}${cambiados.length > 200 ? '\n- …' : ''}\n</details>` : '',
+            ].join('\n');
+          }
+
+          /** Globs de `rutas` que no casan con ningún fichero del repo ni del diff: erratas o rutas relativas a `directorio`. */
+          export function rutasHuerfanas(rutas, ficheros) {
+            const malas = [];
+            for (const [job, globs] of Object.entries(rutas)) {
+              for (const g of globs) if (!ficheros.some(f => globARegExp(g).test(f))) malas.push(`${job}: ${g}`);
+            }
+            return malas;
+          }
+
+          /** Rutas de git sin comillas (core.quotePath) y separadas por NUL: valen tildes y espacios. */
+          const gitRutas = (execFileSync, args) => execFileSync('git', ['-c', 'core.quotePath=false', ...args, '-z'], { encoding: 'utf8', maxBuffer: 64 << 20 })
+            .split('\0').filter(Boolean);
+
+          // --- En Actions (AFECTADO_MAIN=1): lee el entorno, calcula el diff y escribe salidas y resumen. ---
+          async function main() {
+            const { execFileSync } = await import('node:child_process');
+            const { appendFileSync } = await import('node:fs');
+            const env = process.env;
+            // El código de un fork no corre en un runner propio: dejaría estado (store de pnpm, cachés de uv
+            // y herramientas) que luego reusan main y los despliegues.
+            if (env.FORK === 'true' && env.ENTORNO_RUNNER !== 'github-hosted') throw new Error('ci-comun: un PR de un fork no corre en runners propios (usa runs-on de GitHub hosted)');
+            const comandos = Object.fromEntries(JOBS.map(j => [j, env[`CMD_${j.toUpperCase()}`] ?? '']));
+            if (JOBS.every(j => !String(comandos[j]).trim())) throw new Error('ci-comun: ningún comando (lint, tipos, unitarios, build, e2e o comandos)');
+            const rutas = leerRutas(env.RUTAS);
+            let cambiados = null;
+            let base = '';
+            if (env.EVENTO === 'pull_request') {
+              // El checkout de un PR es su commit de fusión: HEAD^1 es la base y el diff, lo que el PR trae.
+              try {
+                base = execFileSync('git', ['rev-parse', 'HEAD^1'], { encoding: 'utf8' }).trim();
+                cambiados = gitRutas(execFileSync, ['diff', '--name-only', '--no-renames', base, 'HEAD']);
+              } catch (e) {
+                console.log(`::warning::No se pudo calcular el diff del PR (${limpio(String(e.message).split('\n')[0])}): corre todo`);
+                base = '';
+              }
+            }
+            if (Object.keys(rutas).length) {
+              const malas = rutasHuerfanas(rutas, [...gitRutas(execFileSync, ['ls-files']), ...(cambiados ?? [])]);
+              if (malas.length) throw new Error(`rutas que no casan con ningún fichero del repo (son desde la raíz del repo, no desde directorio): ${malas.map(limpio).join('; ')}`);
+            }
+            const todoSi = [...(env.TODO_SI?.trim() ? patrones(env.TODO_SI) : TODO_SI), ...patrones(env.COMPARTIDO)];
+            const d = decidir({
+              evento: env.EVENTO, borrador: env.BORRADOR === 'true', usarBorrador: env.USAR_BORRADOR !== 'false',
+              comandos, rutas, todoSi, cambiados,
+            });
+            const out = [`modo=${d.modo}`, `todo=${d.todo}`, `base=${d.todo ? '' : base}`, ...JOBS.map(j => `${j}=${d.jobs[j].corre}`)];
+            if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, out.join('\n') + '\n');
+            const md = resumen(d, cambiados);
+            if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, md + '\n');
+            console.log(md);
+          }
+
+          if (process.env.AFECTADO_MAIN === '1') main().catch(e => { console.log(`::error::${limpio(e.message)}`); process.exit(1); });
+          // <<< afectado.mjs
+          AFECTADO_JS
+
+  estatico:
+    needs: afectado
+    if: needs.afectado.outputs.lint == 'true' || needs.afectado.outputs.tipos == 'true'
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: ${{ inputs.timeout }}
-    defaults:
+    defaults: &defaults
       run:
         working-directory: ${{ inputs.directorio }}
+    env: &entorno-ci
+      CI_ALCANCE: ${{ needs.afectado.outputs.todo == 'true' && 'todo' || 'afectado' }}
+      CI_BASE: ${{ needs.afectado.outputs.base }}
     steps:
-      # Temporales y pnpm del job, no del usuario del runner: dos runners de una misma máquina no se pisan
-      # (ENOTEMPTY en ~/setup-pnpm, ficheros fijos en /tmp).
-      - name: Temporales del job
+      # Temporales del job, no del usuario del runner: dos runners de una misma máquina no se pisan
+      # (ENOTEMPTY en ~/setup-pnpm, ficheros fijos en /tmp). Antes del checkout, desde la raíz.
+      - &temporales
+        name: Temporales del job
+        working-directory: .
         run: |
           d="$RUNNER_TEMP/job-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$d"
           echo "TMPDIR=$d" >> "$GITHUB_ENV"
-      - name: Variables del proyecto
+          echo "CI_CAMBIADOS=$d/cambiados.txt" >> "$GITHUB_ENV"
+      - &variables
+        name: Variables del proyecto
         if: inputs.entorno != ''
+        working-directory: .
         env:
           ENTORNO: ${{ inputs.entorno }}
         run: |
@@ -65,31 +406,250 @@ jobs:
             [[ $l =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { echo "::error::Variable no válida: $l"; exit 1; }
             echo "$l" >> "$GITHUB_ENV"
           done <<< "$ENTORNO"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - *checkout
+      - &cambiados
+        name: Ficheros cambiados
+        run: |
+          if [ -n "$CI_BASE" ]; then git -c core.quotePath=false diff --name-only --no-renames "$CI_BASE" HEAD > "$CI_CAMBIADOS"; else : > "$CI_CAMBIADOS"; fi
+          echo "CI_ALCANCE=$CI_ALCANCE CI_BASE=${CI_BASE:-—} ($(wc -l < "$CI_CAMBIADOS") ficheros)"
+      - &pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: ${{ inputs.directorio }}/package.json
           dest: ${{ runner.temp }}/setup-pnpm
-      # Sin caché de Actions: cada runner tiene su almacén de pnpm, y un node_modules compilado en
-      # otra máquina (otra glibc) no carga (H29 de Eywa, 2026-10-23).
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      # Sin la caché de setup-node: su clave no distingue la glibc y un node-pty compilado en otra
+      # máquina no carga (H29 de Eywa, 2026-10-23). La de abajo sí la lleva.
+      - &node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ inputs.node }}
           package-manager-cache: false
-      - name: Instalar
+      # Claves por sistema, arquitectura, glibc, Node y lockfile. En los runners propios el store de
+      # pnpm y Chromium ya se quedan en la máquina: bajar la caché de GitHub costaría más de lo que
+      # ahorra (cache: auto). La del build vale en todos: el checkout la borra.
+      - &clave
+        name: Claves de caché
+        id: clave
+        env:
+          LOCKFILE: ${{ inputs.lockfile }}
+          NODE_V: ${{ inputs.node }}
+          CACHE: ${{ inputs.cache }}
+          ENTORNO_RUNNER: ${{ runner.environment }}
+        run: |
+          glibc="$(ldd --version 2>/dev/null | head -n1 | awk '{print $NF}')"
+          # El lockfile, en directorio o en una carpeta de encima hasta la raíz del repo (monorepo).
+          d="$PWD"; f=""
+          while :; do
+            if [ -f "$d/$LOCKFILE" ]; then f="$d/$LOCKFILE"; break; fi
+            [ "$d" = "$GITHUB_WORKSPACE" ] || [ "$d" = / ] && break
+            d="$(dirname "$d")"
+          done
+          if [ -n "$f" ]; then lock="$(sha256sum "$f" | cut -c1-20)"; else lock=""; echo "::warning::No hay $LOCKFILE: las cachés no se invalidan con las dependencias"; fi
+          case "$CACHE" in
+            si) usar=true ;; no) usar=false ;;
+            auto) if [ "$ENTORNO_RUNNER" = github-hosted ]; then usar=true; else usar=false; fi ;;
+            *) echo "::error::cache: auto, si o no (no «$CACHE»)"; exit 1 ;;
+          esac
+          {
+            echo "so=$RUNNER_OS-$RUNNER_ARCH-glibc${glibc:-na}-node$NODE_V"
+            echo "lock=${lock:-sin-lockfile}"
+            echo "store=$(pnpm store path --silent)"
+            echo "usar=$usar"
+          } >> "$GITHUB_OUTPUT"
+      - &cache-store
+        name: Caché del store de pnpm
+        if: steps.clave.outputs.usar == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.clave.outputs.store }}
+          key: pnpm-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}
+          restore-keys: pnpm-${{ steps.clave.outputs.so }}-
+      # La caché del build: la leen todos (el checkout la borra) y solo la guardan build, e2e y
+      # comandos, con una entrada por commit. Así no se llena el límite de la caché de Actions.
+      - &cache-build-leer
+        name: Caché del build (leer)
+        if: inputs.cache-build != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ inputs.cache-build }}
+          key: build-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-${{ github.sha }}
+          restore-keys: build-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-
+      - &instalar
+        name: Instalar
+        id: instalar
         env:
           INSTALAR: ${{ inputs.instalar }}
         run: bash -c "$INSTALAR"
-      - if: inputs.chromium
-        run: pnpm exec playwright install chromium
-      - name: CI del proyecto
+      - name: lint
+        if: needs.afectado.outputs.lint == 'true'
         env:
-          COMANDOS: ${{ inputs.comandos }}
-        run: |
+          COMANDOS: ${{ inputs.lint }}
+        run: &correr |
           set -euo pipefail
           while IFS= read -r c; do
             [ -n "$c" ] || continue
-            echo "::group::$c"; bash -c "$c"; echo "::endgroup::"
+            # Sin stdin: un comando que lo lea no se come los siguientes.
+            echo "::group::$c"; bash -c "$c" </dev/null; echo "::endgroup::"
           done <<< "$COMANDOS"
+      - name: tipos
+        # Los tipos se ven aunque falle el lint: un solo run enseña los dos.
+        if: ${{ !cancelled() && needs.afectado.outputs.tipos == 'true' && steps.instalar.outcome == 'success' }}
+        env:
+          COMANDOS: ${{ inputs.tipos }}
+        run: *correr
+
+  unitarios:
+    needs: afectado
+    if: needs.afectado.outputs.unitarios == 'true'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout }}
+    defaults: *defaults
+    env: *entorno-ci
+    steps:
+      - *temporales
+      - *variables
+      - *checkout
+      - *cambiados
+      - *pnpm
+      - *node
+      - *clave
+      - *cache-store
+      - *cache-build-leer
+      - *instalar
+      - name: unitarios
+        env:
+          COMANDOS: ${{ inputs.unitarios }}
+        run: *correr
+
+  build:
+    needs: afectado
+    if: needs.afectado.outputs.build == 'true'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout }}
+    defaults: *defaults
+    env: *entorno-ci
+    steps:
+      - *temporales
+      - *variables
+      - *checkout
+      - *cambiados
+      - *pnpm
+      - *node
+      - *clave
+      - *cache-store
+      - &cache-build
+        name: Caché del build
+        if: inputs.cache-build != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ inputs.cache-build }}
+          key: build-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-${{ github.sha }}
+          restore-keys: build-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-
+      - *instalar
+      - name: build
+        env:
+          COMANDOS: ${{ inputs.build }}
+        run: *correr
+
+  # Fallar pronto: los e2e (lo más caro) no empiezan si lint o tipos fallan.
+  e2e:
+    needs: [afectado, estatico]
+    if: ${{ !cancelled() && needs.afectado.outputs.e2e == 'true' && (needs.estatico.result == 'success' || needs.estatico.result == 'skipped') }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout }}
+    defaults: *defaults
+    env: *entorno-ci
+    steps:
+      - *temporales
+      - *variables
+      - *checkout
+      - *cambiados
+      - *pnpm
+      - *node
+      - *clave
+      - *cache-store
+      - *cache-build
+      - *instalar
+      # Chromium en la carpeta de herramientas del runner: en uno propio se queda entre ejecuciones y
+      # no la comparten los runners con el mismo HOME; en GitHub hosted, con caché por lockfile.
+      - &carpeta-chromium
+        name: Carpeta de Chromium
+        if: inputs.chromium
+        run: |
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TOOL_CACHE/ms-playwright" >> "$GITHUB_ENV"
+      - &cache-chromium
+        name: Caché de Chromium
+        if: inputs.chromium && steps.clave.outputs.usar == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: playwright-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}
+          restore-keys: playwright-${{ steps.clave.outputs.so }}-
+      - &chromium
+        name: Chromium
+        if: inputs.chromium
+        env:
+          ORDEN: ${{ inputs.chromium-orden }}
+        run: bash -c "$ORDEN"
+      - name: e2e
+        env:
+          COMANDOS: ${{ inputs.e2e }}
+        run: *correr
+
+  comandos:
+    needs: afectado
+    if: needs.afectado.outputs.comandos == 'true'
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout }}
+    defaults: *defaults
+    env: *entorno-ci
+    steps:
+      - *temporales
+      - *variables
+      - *checkout
+      - *cambiados
+      - *pnpm
+      - *node
+      - *clave
+      - *cache-store
+      - *cache-build
+      - *instalar
+      - *carpeta-chromium
+      - *cache-chromium
+      - *chromium
+      - name: comandos
+        env:
+          COMANDOS: ${{ inputs.comandos }}
+        run: *correr
+
+  # Verde solo si lo que tocaba correr está en verde (lo saltado por afectado o borrador no cuenta).
+  # En borrador se llama «resultado (borrador)»: un check requerido «resultado» nunca lo da por
+  # bueno. Con always() también sale (en rojo) si se cancela el run.
+  resultado:
+    name: ${{ needs.afectado.outputs.modo == 'borrador' && 'resultado (borrador)' || 'resultado' }}
+    needs: [afectado, estatico, unitarios, build, e2e, comandos]
+    if: ${{ always() }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 5
+    steps:
+      - name: Lo que tocaba, en verde
+        env:
+          MODO: ${{ needs.afectado.outputs.modo }}
+          QUIERE_E2E: ${{ needs.afectado.outputs.e2e }}
+          R_AFECTADO: ${{ needs.afectado.result }}
+          R_ESTATICO: ${{ needs.estatico.result }}
+          R_UNITARIOS: ${{ needs.unitarios.result }}
+          R_BUILD: ${{ needs.build.result }}
+          R_E2E: ${{ needs.e2e.result }}
+          R_COMANDOS: ${{ needs.comandos.result }}
+        run: |
+          mal=0
+          for v in AFECTADO ESTATICO UNITARIOS BUILD E2E COMANDOS; do
+            r="R_$v"; r="${!r}"; echo "$v: $r"
+            case "$r" in success|skipped) ;; *) mal=1 ;; esac
+          done
+          [ "$R_AFECTADO" = success ] || mal=1
+          # e2e tocaba y no corrió: fue por lint o tipos (ya en rojo arriba) o por algo raro.
+          if [ "$QUIERE_E2E" = true ] && [ "$R_E2E" != success ]; then echo "e2e tocaba y no pasó"; mal=1; fi
+          echo "modo: $MODO"
+          exit $mal

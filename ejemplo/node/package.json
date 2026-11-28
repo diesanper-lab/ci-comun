@@ -1,0 +1,13 @@
+{
+  "name": "ejemplo-ci-node",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.6",
+  "scripts": {
+    "lint": "node scripts/lint.mjs",
+    "tipos": "node --check src/suma.mjs && node --check src/web.mjs",
+    "test": "node scripts/afectados.mjs",
+    "build": "node scripts/build.mjs",
+    "e2e": "node scripts/build.mjs && node --test e2e/*.test.mjs"
+  }
+}

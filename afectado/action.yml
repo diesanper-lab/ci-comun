@@ -1,0 +1,49 @@
+name: afectado
+description: >-
+  Decide qué jobs de CI corren según el evento, el borrador del PR y las rutas cambiadas (la misma
+  regla que ci-node y ci-python). Necesita node y el checkout del commit de fusión del PR con fetch-depth 2.
+  Salidas: modo (borrador|completa), todo (true|false), base y una por job (lint, tipos, unitarios,
+  build, e2e, comandos) con true o false.
+inputs:
+  lint: { description: Comandos de lint (vacío = no hay), default: "" }
+  tipos: { description: Comandos de tipos, default: "" }
+  unitarios: { description: Tests unitarios, default: "" }
+  build: { description: Build, default: "" }
+  e2e: { description: e2e, default: "" }
+  comandos: { description: Todo en uno (v1), default: "" }
+  rutas: { description: "Líneas «job: glob…»", default: "" }
+  compartido: { description: Globs que obligan a correr todo, además de los de serie, default: "" }
+  todo-si: { description: Sustituye la lista de serie, default: "" }
+  borrador: { description: Modo borrador (true|false), default: "true" }
+outputs:
+  modo: { description: borrador o completa, value: "${{ steps.d.outputs.modo }}" }
+  todo: { description: true si corre todo, value: "${{ steps.d.outputs.todo }}" }
+  base: { description: Base del PR si solo va lo afectado, value: "${{ steps.d.outputs.base }}" }
+  lint: { description: Corre lint, value: "${{ steps.d.outputs.lint }}" }
+  tipos: { description: Corre tipos, value: "${{ steps.d.outputs.tipos }}" }
+  unitarios: { description: Corren los unitarios, value: "${{ steps.d.outputs.unitarios }}" }
+  build: { description: Corre el build, value: "${{ steps.d.outputs.build }}" }
+  e2e: { description: Corren los e2e, value: "${{ steps.d.outputs.e2e }}" }
+  comandos: { description: Corre comandos, value: "${{ steps.d.outputs.comandos }}" }
+runs:
+  using: composite
+  steps:
+    - id: d
+      shell: bash
+      env:
+        AFECTADO_MAIN: "1"
+        EVENTO: ${{ github.event_name }}
+        FORK: ${{ github.event.pull_request.head.repo.fork == true }}
+        ENTORNO_RUNNER: ${{ runner.environment }}
+        BORRADOR: ${{ github.event.pull_request.draft == true }}
+        USAR_BORRADOR: ${{ inputs.borrador }}
+        RUTAS: ${{ inputs.rutas }}
+        COMPARTIDO: ${{ inputs.compartido }}
+        TODO_SI: ${{ inputs.todo-si }}
+        CMD_LINT: ${{ inputs.lint }}
+        CMD_TIPOS: ${{ inputs.tipos }}
+        CMD_UNITARIOS: ${{ inputs.unitarios }}
+        CMD_BUILD: ${{ inputs.build }}
+        CMD_E2E: ${{ inputs.e2e }}
+        CMD_COMANDOS: ${{ inputs.comandos }}
+      run: node "$GITHUB_ACTION_PATH/afectado.mjs"
