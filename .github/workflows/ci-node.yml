@@ -79,7 +79,7 @@ on:
         type: string
         default: ""
       borrador:
-        description: Con el PR en borrador, solo lint, tipos y unitarios
+        description: "Con el PR en borrador, solo lint, tipos y unitarios (false con la cola de Eywa: README)"
         type: boolean
         default: true
       cache:

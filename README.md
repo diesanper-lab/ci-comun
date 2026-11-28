@@ -35,7 +35,7 @@ Lo que entra en main pasa siempre la batería completa; lo que se recorta son lo
 
 | Cuándo | Qué corre |
 |---|---|
-| PR en **borrador** | lint, tipos y unitarios de lo afectado (objetivo < 3 min) |
+| PR en **borrador** (sin la cola de Eywa; ver abajo) | lint, tipos y unitarios de lo afectado (objetivo < 3 min) |
 | PR **listo** (`ready_for_review`) | todo lo afectado; e2e solo si lint y tipos pasan |
 | `push` a main, `merge_group`, a mano, programado | **todo**, siempre |
 
@@ -49,8 +49,14 @@ Lo que entra en main pasa siempre la batería completa; lo que se recorta son lo
   `CI_CAMBIADOS` (fichero con las rutas). Unitarios de lo afectado con Vitest:
   `pnpm exec vitest run ${CI_BASE:+--changed $CI_BASE}`; con pytest, `pytest-testmon` o lo que lea
   `CI_CAMBIADOS`.
-- **Borrador:** el caller tiene que pedir `ready_for_review` en `pull_request.types`. Con
-  `borrador: false` se desactiva.
+- **Borrador** (de momento **solo para proyectos sin la cola de Eywa**): el caller tiene que pedir
+  `ready_for_review` en `pull_request.types`. Con `borrador: false` se desactiva, y es lo que tiene
+  que poner un proyecto que publique por la cola de Eywa. Motivo, comprobado en el PR #2: tras
+  `gh pr ready`, GitHub conserva en el resumen de checks de la cabeza los del run en borrador junto
+  a los del run nuevo (no se deduplican por nombre). Un `resultado` del borrador en verde puede dar la
+  cabeza por buena unos segundos antes de que empiece la CI completa, y un run del borrador
+  cancelado deja un check en rojo en esa cabeza. Se quita esta limitación cuando la cola de Eywa
+  deduplique los checks y espere al run posterior al `ready` (en `ideas.md` de Eywa).
 - **Caché**, con clave por sistema, glibc, Node y lockfile: el store de pnpm y Chromium por la caché
   de Actions solo en GitHub hosted (`cache: auto`; en un runner propio ya se quedan en la máquina y
   bajarlos costaría más de lo que ahorran), la de uv igual, y `cache-build` (`.next/cache`,
