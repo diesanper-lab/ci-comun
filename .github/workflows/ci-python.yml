@@ -26,6 +26,10 @@ on:
         description: Versión de Python
         type: string
         default: "3.12"
+      uv:
+        description: Versión de uv (p. ej. 0.12.24). Vacío, la de required-version del proyecto o la última
+        type: string
+        default: ""
       lint:
         description: Comandos de lint, uno por línea
         type: string
@@ -380,6 +384,7 @@ jobs:
       - &uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: ${{ inputs.uv }}
           python-version: ${{ inputs.python }}
           working-directory: ${{ inputs.directorio }}
           enable-cache: ${{ inputs.cache == 'si' && 'true' || inputs.cache == 'no' && 'false' || 'auto' }}
