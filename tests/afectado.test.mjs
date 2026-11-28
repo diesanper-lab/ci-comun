@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decidir, globARegExp, leerRutas, resumen, TODO_SI } from '../afectado/afectado.mjs';
+import { decidir, globARegExp, leerRutas, limpio, resumen, rutasHuerfanas, TODO_SI } from '../afectado/afectado.mjs';
 
 const todos = { lint: 'pnpm lint', tipos: 'pnpm tsc', unitarios: 'pnpm test', build: 'pnpm build', e2e: 'pnpm e2e' };
 const corre = d => Object.entries(d.jobs).filter(([, v]) => v.corre).map(([k]) => k);
@@ -22,6 +22,33 @@ test('globs: ** cruza carpetas, * no, {a,b} y patrones sin / a cualquier profund
   assert.ok(!globARegExp('.github/**').test('x/.github/ci.yml'));
   assert.ok(globARegExp('docs/').test('docs/a/b.md'));
   assert.ok(!globARegExp('a.b').test('axb'), 'el punto es literal');
+});
+
+test('globs como .gitignore: un nombre sin comodines vale por la carpeta y «/» inicial ancla', () => {
+  assert.ok(globARegExp('src').test('src/a.ts'));
+  assert.ok(globARegExp('src').test('apps/src/a.ts'));
+  assert.ok(globARegExp('/src').test('src/a/b.ts'));
+  assert.ok(!globARegExp('/src').test('apps/src/a.ts'));
+  assert.ok(globARegExp('/src/**').test('src/a.ts'));
+  assert.ok(globARegExp('src/componentes/**').test('src/componentes/Añadir.tsx'));
+  assert.ok(!globARegExp('src').test('srcx/a.ts'));
+  assert.throws(() => globARegExp('src/[ab].ts'), /no admitido/);
+  assert.throws(() => globARegExp('!src/**'), /no admitido/);
+});
+
+test('rutas que no casan con ningún fichero: se señalan', () => {
+  assert.deepEqual(rutasHuerfanas({ e2e: ['src/**', 'e2e/**'] }, ['src/a.ts']), ['e2e: e2e/**']);
+  assert.deepEqual(rutasHuerfanas({ e2e: ['src'] }, ['src/a.ts']), []);
+});
+
+test('pull_request_target no se admite', () => {
+  assert.throws(() => decidir({ evento: 'pull_request_target', comandos: todos, cambiados: ['a'] }), /pull_request_target/);
+});
+
+test('el resumen no deja pasar caracteres de control (comandos de workflow)', () => {
+  assert.equal(limpio('x\n::warning::y'), 'x?::warning::y');
+  const d = decidir({ evento: 'pull_request', comandos: todos, cambiados: ['a\n::error::b'] });
+  assert.doesNotMatch(resumen(d, ['a\n::error::b']), /\n::error::/);
 });
 
 test('main, la cola y a mano: siempre todo y la CI completa', () => {
@@ -92,23 +119,41 @@ test('en Actions: salidas y resumen desde el commit de fusión del PR', () => {
   git('init', '-q', '-b', 'main');
   mkdirSync(path.join(dir, 'src')); mkdirSync(path.join(dir, 'docs'));
   writeFileSync(path.join(dir, 'src/a.ts'), '1'); git('add', '.'); git('commit', '-qm', 'base');
-  git('checkout', '-qb', 'pr'); writeFileSync(path.join(dir, 'docs/x.md'), 'x'); git('add', '.'); git('commit', '-qm', 'pr');
+  mkdirSync(path.join(dir, 'web'));
+  writeFileSync(path.join(dir, 'web/base.ts'), '0'); git('add', '.'); git('commit', '-qm', 'web');
+  git('checkout', '-qb', 'pr'); writeFileSync(path.join(dir, 'docs/x.md'), 'x'); writeFileSync(path.join(dir, 'web/Añadir.tsx'), 'ñ');
+  git('add', '.'); git('commit', '-qm', 'pr');
   git('checkout', '-q', 'main'); writeFileSync(path.join(dir, 'src/b.ts'), '2'); git('add', '.'); git('commit', '-qm', 'main avanza');
   git('merge', '-q', '--no-ff', '-m', 'fusión', 'pr');
   const out = path.join(dir, 'out'); const sum = path.join(dir, 'sum');
   writeFileSync(out, ''); writeFileSync(sum, '');
   const script = fileURLToPath(new URL('../afectado/afectado.mjs', import.meta.url));
   execFileSync('node', [script], { cwd: dir, env: { ...process.env, AFECTADO_MAIN: '1', EVENTO: 'pull_request', BORRADOR: 'false', USAR_BORRADOR: 'true',
-    RUTAS: 'e2e: src/**', CMD_LINT: 'x', CMD_E2E: 'y', GITHUB_OUTPUT: out, GITHUB_STEP_SUMMARY: sum } });
+    RUTAS: 'e2e: src/**\nbuild: web', CMD_LINT: 'x', CMD_E2E: 'y', CMD_BUILD: 'z', GITHUB_OUTPUT: out, GITHUB_STEP_SUMMARY: sum } });
   const o = Object.fromEntries(readFileSync(out, 'utf8').trim().split('\n').map(l => l.split('=')));
   assert.equal(o.todo, 'false');
   assert.equal(o.lint, 'true');
   assert.equal(o.e2e, 'false', 'src/b.ts es de main, no del PR');
+  assert.equal(o.build, 'true', 'web/Añadir.tsx (con tilde) casa con «web»');
   assert.equal(o.base, git('rev-parse', 'HEAD^1').trim());
   assert.match(readFileSync(sum, 'utf8'), /docs\/x\.md/);
 });
 
+const script = fileURLToPath(new URL('../afectado/afectado.mjs', import.meta.url));
+const falla = env => {
+  try { execFileSync('node', [script], { stdio: 'pipe', encoding: 'utf8', env: { ...process.env, AFECTADO_MAIN: '1', ...env } }); } catch (e) { return e.stdout; }
+  assert.fail('tenía que fallar');
+};
+
 test('en Actions: sin ningún comando, falla', () => {
-  const script = fileURLToPath(new URL('../afectado/afectado.mjs', import.meta.url));
-  assert.throws(() => execFileSync('node', [script], { stdio: 'pipe', env: { ...process.env, AFECTADO_MAIN: '1', EVENTO: 'push' } }));
+  assert.match(falla({ EVENTO: 'push' }), /ningún comando/);
+});
+
+test('en Actions: un PR de un fork en un runner propio, falla; en hosted, no', () => {
+  assert.match(falla({ EVENTO: 'push', CMD_LINT: 'x', FORK: 'true', ENTORNO_RUNNER: 'self-hosted' }), /fork/);
+  execFileSync('node', [script], { stdio: 'pipe', env: { ...process.env, AFECTADO_MAIN: '1', EVENTO: 'push', CMD_LINT: 'x', FORK: 'true', ENTORNO_RUNNER: 'github-hosted' } });
+});
+
+test('en Actions: una ruta que no casa con nada del repo, falla', () => {
+  assert.match(falla({ EVENTO: 'push', CMD_E2E: 'x', RUTAS: 'e2e: no-existe/**' }), /no casan.*no-existe/);
 });

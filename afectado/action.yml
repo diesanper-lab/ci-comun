@@ -1,7 +1,7 @@
 name: afectado
 description: >-
   Decide qué jobs de CI corren según el evento, el borrador del PR y las rutas cambiadas (la misma
-  regla que ci-node y ci-python). Necesita el checkout del commit de fusión del PR con fetch-depth 2.
+  regla que ci-node y ci-python). Necesita node y el checkout del commit de fusión del PR con fetch-depth 2.
   Salidas: modo (borrador|completa), todo (true|false), base y una por job (lint, tipos, unitarios,
   build, e2e, comandos) con true o false.
 inputs:
@@ -33,6 +33,8 @@ runs:
       env:
         AFECTADO_MAIN: "1"
         EVENTO: ${{ github.event_name }}
+        FORK: ${{ github.event.pull_request.head.repo.fork == true }}
+        ENTORNO_RUNNER: ${{ runner.environment }}
         BORRADOR: ${{ github.event.pull_request.draft == true }}
         USAR_BORRADOR: ${{ inputs.borrador }}
         RUTAS: ${{ inputs.rutas }}

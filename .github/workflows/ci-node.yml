@@ -14,7 +14,7 @@ name: ci-node
 #       with:
 #         lint: pnpm lint
 #         tipos: pnpm typecheck
-#         unitarios: pnpm exec vitest run ${CI_BASE:+--changed $CI_BASE}
+#         unitarios: pnpm exec vitest run --passWithNoTests ${CI_BASE:+--changed $CI_BASE}
 #         build: pnpm build
 #         e2e: pnpm test:e2e
 #         chromium: true
@@ -67,7 +67,7 @@ on:
         type: string
         default: ""
       rutas:
-        description: "Líneas «job: glob…»: el job solo corre si cambia algo de sus rutas"
+        description: "Líneas «job: glob…», desde la raíz del repo: el job solo corre si cambia algo de sus rutas"
         type: string
         default: ""
       compartido:
@@ -87,7 +87,7 @@ on:
         type: string
         default: auto
       cache-build:
-        description: Carpetas de caché del build, una por línea (.next/cache, node_modules/.vite…)
+        description: Carpetas de caché del build, una por línea y desde la raíz del repo (apps/web/.next/cache…)
         type: string
         default: ""
       lockfile:
@@ -129,9 +129,10 @@ on:
 permissions:
   contents: read
 
-# Por PR (o rama) y carpeta: un push nuevo cancela la CI vieja del PR. En main no se cancela nada.
+# Por PR, carpeta, versión y runner: un push nuevo cancela la CI vieja del PR. Fuera de un PR el grupo
+# es el commit: en main cada commit tiene su CI y no se cancela ni se encola nada.
 concurrency:
-  group: ci-comun-node-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.directorio }}
+  group: ci-comun-node-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.sha }}-${{ inputs.directorio }}-${{ inputs.node }}-${{ inputs.runs-on }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -155,11 +156,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+      # Node para afectado.mjs: un runner de Python no tiene por qué tenerlo en el PATH.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
       - name: Qué corre
         id: d
         env:
           AFECTADO_MAIN: "1"
           EVENTO: ${{ github.event_name }}
+          FORK: ${{ github.event.pull_request.head.repo.fork == true }}
+          ENTORNO_RUNNER: ${{ runner.environment }}
           BORRADOR: ${{ github.event.pull_request.draft == true }}
           USAR_BORRADOR: ${{ inputs.borrador }}
           RUTAS: ${{ inputs.rutas }}
@@ -193,17 +201,26 @@ jobs:
             'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'uv.lock', 'poetry.lock', 'requirements*.txt',
             'package.json', 'pnpm-workspace.yaml', 'pyproject.toml', '.npmrc', '.nvmrc', '.node-version',
             '.python-version', 'tsconfig*.json', '*.config.{js,cjs,mjs,ts,cts,mts}', '.github/**',
-            '**/migrations/**', '**/schema.{sql,prisma,graphql}',
+            '**/migrations/**', '**/schema.{sql,prisma,graphql}', '*.config.json', 'turbo.json', 'nx.json',
+            'Dockerfile*',
           ];
 
           /** Más de esto, todo: un diff así no es «un PR pequeño» y listar rutas no ahorra nada. */
           export const MAX_CAMBIADOS = 1000;
 
-          /** Glob a RegExp: `**` cualquier cosa (también «/»), `*` y `?` sin «/», `{a,b}` alternativas. */
+          /**
+           * Glob a RegExp: `**` cualquier cosa (también «/»), `*` y `?` sin «/», `{a,b}` alternativas.
+           * Como en .gitignore: sin «/» (salvo uno final) vale a cualquier profundidad, una «/» inicial ancla
+           * a la raíz, y un nombre sin comodines vale también por la carpeta entera (`src` = `src/**`).
+           * `[…]` y `!` no se admiten: fallan, para que un patrón mal entendido no salte un job en silencio.
+           */
           export function globARegExp(glob) {
             let g = glob.trim().replace(/^\.\//, '');
-            // Sin «/» (salvo uno final), a cualquier profundidad, como en .gitignore.
-            if (!g.replace(/\/$/, '').includes('/')) g = `**/${g}`;
+            if (/[[\]!]/.test(g)) throw new Error(`glob no admitido «${glob}»: sin [ ] ni ! (usa {a,b})`);
+            const anclado = g.startsWith('/');
+            g = g.replace(/^\/+/, '');
+            const carpeta = !/[*?{]/.test(g) && !g.endsWith('/');
+            if (!anclado && !g.replace(/\/$/, '').includes('/')) g = `**/${g}`;
             if (g.endsWith('/')) g += '**';
             let re = '';
             let llaves = 0;
@@ -221,7 +238,7 @@ jobs:
               else if (c === ',' && llaves) re += '|';
               else re += c.replace(/[.+^$()|[\]\\]/g, '\\$&');
             }
-            return new RegExp(`^${re}$`);
+            return new RegExp(carpeta ? `^${re}(?:/.*)?$` : `^${re}$`);
           }
 
           /** Patrones de una entrada: separados por espacios o líneas; «#» empieza un comentario. */
@@ -253,7 +270,8 @@ jobs:
            *   jobs: Record<string, { corre: boolean, motivo: string }> }}
            */
           export function decidir({ evento, borrador = false, usarBorrador = true, comandos = {}, rutas = {}, todoSi = TODO_SI, cambiados = null }) {
-            const enPr = evento === 'pull_request' || evento === 'pull_request_target';
+            if (evento === 'pull_request_target') throw new Error('ci-comun no admite pull_request_target: el checkout no es el commit de fusión del PR');
+            const enPr = evento === 'pull_request';
             const modo = enPr && borrador && usarBorrador ? 'borrador' : 'completa';
             let todo = true;
             let motivo;
@@ -277,50 +295,72 @@ jobs:
             return { modo, todo, motivo, jobs };
           }
 
+          /** Sin caracteres de control: un nombre de fichero no puede meter comandos de workflow (`::…`). */
+          export const limpio = s => String(s).replace(/[\u0000-\u001f\u007f]/g, '?');
+
           /** El resumen del run: qué corre, qué se salta y por qué. */
           export function resumen(d, cambiados) {
             const filas = JOBS.filter(j => d.jobs[j].motivo !== 'sin comandos')
-              .map(j => `| ${j} | ${d.jobs[j].corre ? 'corre' : '**se salta**'} | ${d.jobs[j].motivo} |`);
+              .map(j => `| ${j} | ${d.jobs[j].corre ? 'corre' : '**se salta**'} | ${limpio(d.jobs[j].motivo)} |`);
             const saltados = JOBS.filter(j => !d.jobs[j].corre && d.jobs[j].motivo !== 'sin comandos');
             return [
               `### ci-comun: ${d.modo === 'borrador' ? 'PR en borrador (solo lo rápido)' : 'CI completa'}${d.todo ? '' : ', solo lo afectado'}`,
               '',
-              d.motivo,
+              limpio(d.motivo),
               '',
               '| Job | | Por qué |', '|---|---|---|', ...filas,
               '',
               saltados.length ? `Se salta: ${saltados.join(', ')}.` : 'No se salta nada.',
               d.modo === 'borrador' ? '\nLa CI completa corre al marcar el PR como listo (ready_for_review), y siempre en main y en la cola.' : '',
-              cambiados?.length && !d.todo ? `\n<details><summary>${cambiados.length} ficheros cambiados</summary>\n\n${cambiados.slice(0, 200).map(f => `- \`${f}\``).join('\n')}${cambiados.length > 200 ? '\n- …' : ''}\n</details>` : '',
+              cambiados?.length && !d.todo ? `\n<details><summary>${cambiados.length} ficheros cambiados</summary>\n\n${cambiados.slice(0, 200).map(f => `- \`${limpio(f)}\``).join('\n')}${cambiados.length > 200 ? '\n- …' : ''}\n</details>` : '',
             ].join('\n');
           }
+
+          /** Globs de `rutas` que no casan con ningún fichero del repo ni del diff: erratas o rutas relativas a `directorio`. */
+          export function rutasHuerfanas(rutas, ficheros) {
+            const malas = [];
+            for (const [job, globs] of Object.entries(rutas)) {
+              for (const g of globs) if (!ficheros.some(f => globARegExp(g).test(f))) malas.push(`${job}: ${g}`);
+            }
+            return malas;
+          }
+
+          /** Rutas de git sin comillas (core.quotePath) y separadas por NUL: valen tildes y espacios. */
+          const gitRutas = (execFileSync, args) => execFileSync('git', ['-c', 'core.quotePath=false', ...args, '-z'], { encoding: 'utf8', maxBuffer: 64 << 20 })
+            .split('\0').filter(Boolean);
 
           // --- En Actions (AFECTADO_MAIN=1): lee el entorno, calcula el diff y escribe salidas y resumen. ---
           async function main() {
             const { execFileSync } = await import('node:child_process');
             const { appendFileSync } = await import('node:fs');
             const env = process.env;
+            // El código de un fork no corre en un runner propio: dejaría estado (store de pnpm, cachés de uv
+            // y herramientas) que luego reusan main y los despliegues.
+            if (env.FORK === 'true' && env.ENTORNO_RUNNER !== 'github-hosted') throw new Error('ci-comun: un PR de un fork no corre en runners propios (usa runs-on de GitHub hosted)');
             const comandos = Object.fromEntries(JOBS.map(j => [j, env[`CMD_${j.toUpperCase()}`] ?? '']));
+            if (JOBS.every(j => !String(comandos[j]).trim())) throw new Error('ci-comun: ningún comando (lint, tipos, unitarios, build, e2e o comandos)');
+            const rutas = leerRutas(env.RUTAS);
             let cambiados = null;
             let base = '';
-            const enPr = env.EVENTO === 'pull_request' || env.EVENTO === 'pull_request_target';
-            if (enPr) {
+            if (env.EVENTO === 'pull_request') {
               // El checkout de un PR es su commit de fusión: HEAD^1 es la base y el diff, lo que el PR trae.
               try {
                 base = execFileSync('git', ['rev-parse', 'HEAD^1'], { encoding: 'utf8' }).trim();
-                cambiados = execFileSync('git', ['diff', '--name-only', '--no-renames', base, 'HEAD'], { encoding: 'utf8', maxBuffer: 64 << 20 })
-                  .split('\n').filter(Boolean);
+                cambiados = gitRutas(execFileSync, ['diff', '--name-only', '--no-renames', base, 'HEAD']);
               } catch (e) {
-                console.log(`::warning::No se pudo calcular el diff del PR (${String(e.message).split('\n')[0]}): corre todo`);
+                console.log(`::warning::No se pudo calcular el diff del PR (${limpio(String(e.message).split('\n')[0])}): corre todo`);
                 base = '';
               }
+            }
+            if (Object.keys(rutas).length) {
+              const malas = rutasHuerfanas(rutas, [...gitRutas(execFileSync, ['ls-files']), ...(cambiados ?? [])]);
+              if (malas.length) throw new Error(`rutas que no casan con ningún fichero del repo (son desde la raíz del repo, no desde directorio): ${malas.map(limpio).join('; ')}`);
             }
             const todoSi = [...(env.TODO_SI?.trim() ? patrones(env.TODO_SI) : TODO_SI), ...patrones(env.COMPARTIDO)];
             const d = decidir({
               evento: env.EVENTO, borrador: env.BORRADOR === 'true', usarBorrador: env.USAR_BORRADOR !== 'false',
-              comandos, rutas: leerRutas(env.RUTAS), todoSi, cambiados,
+              comandos, rutas, todoSi, cambiados,
             });
-            if (JOBS.every(j => !String(comandos[j]).trim())) throw new Error('ci-comun: ningún comando (lint, tipos, unitarios, build, e2e o comandos)');
             const out = [`modo=${d.modo}`, `todo=${d.todo}`, `base=${d.todo ? '' : base}`, ...JOBS.map(j => `${j}=${d.jobs[j].corre}`)];
             if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, out.join('\n') + '\n');
             const md = resumen(d, cambiados);
@@ -328,7 +368,7 @@ jobs:
             console.log(md);
           }
 
-          if (process.env.AFECTADO_MAIN === '1') main().catch(e => { console.log(`::error::${e.message}`); process.exit(1); });
+          if (process.env.AFECTADO_MAIN === '1') main().catch(e => { console.log(`::error::${limpio(e.message)}`); process.exit(1); });
           // <<< afectado.mjs
           AFECTADO_JS
 
@@ -370,7 +410,7 @@ jobs:
       - &cambiados
         name: Ficheros cambiados
         run: |
-          if [ -n "$CI_BASE" ]; then git diff --name-only --no-renames "$CI_BASE" HEAD > "$CI_CAMBIADOS"; else : > "$CI_CAMBIADOS"; fi
+          if [ -n "$CI_BASE" ]; then git -c core.quotePath=false diff --name-only --no-renames "$CI_BASE" HEAD > "$CI_CAMBIADOS"; else : > "$CI_CAMBIADOS"; fi
           echo "CI_ALCANCE=$CI_ALCANCE CI_BASE=${CI_BASE:-—} ($(wc -l < "$CI_CAMBIADOS") ficheros)"
       - &pnpm
         uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -397,7 +437,14 @@ jobs:
           ENTORNO_RUNNER: ${{ runner.environment }}
         run: |
           glibc="$(ldd --version 2>/dev/null | head -n1 | awk '{print $NF}')"
-          lock="$(sha256sum "$LOCKFILE" 2>/dev/null | cut -c1-20)"
+          # El lockfile, en directorio o en una carpeta de encima hasta la raíz del repo (monorepo).
+          d="$PWD"; f=""
+          while :; do
+            if [ -f "$d/$LOCKFILE" ]; then f="$d/$LOCKFILE"; break; fi
+            [ "$d" = "$GITHUB_WORKSPACE" ] || [ "$d" = / ] && break
+            d="$(dirname "$d")"
+          done
+          if [ -n "$f" ]; then lock="$(sha256sum "$f" | cut -c1-20)"; else lock=""; echo "::warning::No hay $LOCKFILE: las cachés no se invalidan con las dependencias"; fi
           case "$CACHE" in
             si) usar=true ;; no) usar=false ;;
             auto) if [ "$ENTORNO_RUNNER" = github-hosted ]; then usar=true; else usar=false; fi ;;
@@ -417,14 +464,16 @@ jobs:
           path: ${{ steps.clave.outputs.store }}
           key: pnpm-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}
           restore-keys: pnpm-${{ steps.clave.outputs.so }}-
-      - &cache-build
-        name: Caché del build
+      # La caché del build: la leen todos (el checkout la borra) y solo la guardan build, e2e y
+      # comandos, con una entrada por commit. Así no se llena el límite de la caché de Actions.
+      - &cache-build-leer
+        name: Caché del build (leer)
         if: inputs.cache-build != ''
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ inputs.cache-build }}
-          key: build-${{ github.job }}-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-${{ github.sha }}
-          restore-keys: build-${{ github.job }}-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-
+          key: build-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-${{ github.sha }}
+          restore-keys: build-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-
       - &instalar
         name: Instalar
         id: instalar
@@ -439,7 +488,8 @@ jobs:
           set -euo pipefail
           while IFS= read -r c; do
             [ -n "$c" ] || continue
-            echo "::group::$c"; bash -c "$c"; echo "::endgroup::"
+            # Sin stdin: un comando que lo lea no se come los siguientes.
+            echo "::group::$c"; bash -c "$c" </dev/null; echo "::endgroup::"
           done <<< "$COMANDOS"
       - name: tipos
         # Los tipos se ven aunque falle el lint: un solo run enseña los dos.
@@ -464,7 +514,7 @@ jobs:
       - *node
       - *clave
       - *cache-store
-      - *cache-build
+      - *cache-build-leer
       - *instalar
       - name: unitarios
         env:
@@ -487,7 +537,14 @@ jobs:
       - *node
       - *clave
       - *cache-store
-      - *cache-build
+      - &cache-build
+        name: Caché del build
+        if: inputs.cache-build != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ inputs.cache-build }}
+          key: build-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-${{ github.sha }}
+          restore-keys: build-${{ steps.clave.outputs.so }}-${{ steps.clave.outputs.lock }}-
       - *instalar
       - name: build
         env:
@@ -513,16 +570,13 @@ jobs:
       - *cache-store
       - *cache-build
       - *instalar
-      # Chromium: en un runner propio, en su carpeta de herramientas (se queda entre ejecuciones y
-      # no la comparten los runners con el mismo HOME); en GitHub hosted, con caché por lockfile.
+      # Chromium en la carpeta de herramientas del runner: en uno propio se queda entre ejecuciones y
+      # no la comparten los runners con el mismo HOME; en GitHub hosted, con caché por lockfile.
       - &carpeta-chromium
         name: Carpeta de Chromium
         if: inputs.chromium
-        env:
-          USAR: ${{ steps.clave.outputs.usar }}
         run: |
-          if [ "$USAR" = true ]; then d="$HOME/.cache/ms-playwright"; else d="$RUNNER_TOOL_CACHE/ms-playwright"; fi
-          echo "PLAYWRIGHT_BROWSERS_PATH=$d" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TOOL_CACHE/ms-playwright" >> "$GITHUB_ENV"
       - &cache-chromium
         name: Caché de Chromium
         if: inputs.chromium && steps.clave.outputs.usar == 'true'
@@ -569,9 +623,12 @@ jobs:
         run: *correr
 
   # Verde solo si lo que tocaba correr está en verde (lo saltado por afectado o borrador no cuenta).
+  # En borrador se llama «resultado (borrador)»: un check requerido «resultado» nunca lo da por
+  # bueno. Con always() también sale (en rojo) si se cancela el run.
   resultado:
+    name: ${{ needs.afectado.outputs.modo == 'borrador' && 'resultado (borrador)' || 'resultado' }}
     needs: [afectado, estatico, unitarios, build, e2e, comandos]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 5
     steps:

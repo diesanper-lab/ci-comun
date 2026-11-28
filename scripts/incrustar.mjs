@@ -15,6 +15,8 @@ export function incrustar(yaml, codigo) {
   const sangria = m[1];
   const lineas = codigo.replace(/\n$/, '').split('\n');
   if (lineas.some(l => l.trim() === FIN)) throw new Error(`afectado.mjs no puede tener una línea «${FIN}»`);
+  // Dentro de run:, Actions evaluaría la expresión antes de que node vea el código.
+  if (codigo.includes('${{')) throw new Error('afectado.mjs no puede contener «${{»');
   const cuerpo = lineas.map(l => (l ? sangria + l : '')).join('\n');
   const abre = m[0].split('\n')[0];
   const cierra = m[0].trimEnd().split('\n').at(-1);

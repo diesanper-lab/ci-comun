@@ -47,7 +47,7 @@ Lo que entra en main pasa siempre la batería completa; lo que se recorta son lo
   enseña qué corrió, qué se saltó y por qué.
 - Los comandos ven `CI_ALCANCE` (`afectado`|`todo`), `CI_BASE` (la base del PR, vacía si va todo) y
   `CI_CAMBIADOS` (fichero con las rutas). Unitarios de lo afectado con Vitest:
-  `pnpm exec vitest run ${CI_BASE:+--changed $CI_BASE}`; con pytest, `pytest-testmon` o lo que lea
+  `pnpm exec vitest run --passWithNoTests ${CI_BASE:+--changed $CI_BASE}`; con pytest, `pytest-testmon` o lo que lea
   `CI_CAMBIADOS`.
 - **Borrador** (de momento **solo para proyectos sin la cola de Eywa**): el caller tiene que pedir
   `ready_for_review` en `pull_request.types`. Con `borrador: false` se desactiva, y es lo que tiene
@@ -61,11 +61,16 @@ Lo que entra en main pasa siempre la batería completa; lo que se recorta son lo
   de Actions solo en GitHub hosted (`cache: auto`; en un runner propio ya se quedan en la máquina y
   bajarlos costaría más de lo que ahorran), la de uv igual, y `cache-build` (`.next/cache`,
   `node_modules/.vite`…, rutas desde la raíz del repo) en todos, porque el checkout la borra.
-- **Concurrencia** por PR (o rama) y carpeta: un push nuevo cancela la CI vieja del PR; en main no
-  se cancela nada.
-- El job final es **`resultado`**: verde solo si lo que tocaba correr está en verde. En borrador
-  también es verde (no llega a main: GitHub no fusiona un borrador), y el workflow da `modo` y `todo`
-  como salidas por si el caller quiere exigir la CI completa.
+- **Concurrencia** por PR, carpeta, versión y runner: un push nuevo cancela la CI vieja del PR.
+  Fuera de un PR el grupo es el commit: en main no se cancela ni se encola nada.
+- **Seguridad:** un PR de un fork no corre en runners propios (dejaría estado en la máquina que luego
+  reusan main y los despliegues) y `pull_request_target` no se admite.
+- **Rutas:** globs desde la raíz del repo, como en `.gitignore` (`src` vale por la carpeta, `/x` ancla
+  a la raíz, `{a,b}` alternativas; sin `[ ]` ni `!`). Un glob que no casa con ningún fichero del
+  repo hace fallar `afectado`: así una errata no salta un job en silencio.
+- El job final es **`resultado`**: verde solo si lo que tocaba correr está en verde, y en rojo si el
+  run se cancela. En borrador se llama `resultado (borrador)`, así que un check requerido
+  `resultado` nunca lo cumple un run de borrador. El workflow da `modo` y `todo` como salidas.
 - `comandos` (v1) sigue valiendo: un job con todo, en todos los modos, sin optimizar.
 
 Uso mínimo:
@@ -82,7 +87,7 @@ jobs:
     with:
       lint: pnpm lint
       tipos: pnpm typecheck
-      unitarios: pnpm exec vitest run ${CI_BASE:+--changed $CI_BASE}
+      unitarios: pnpm exec vitest run --passWithNoTests ${CI_BASE:+--changed $CI_BASE}
       build: pnpm build
       e2e: pnpm test:e2e
       chromium: true

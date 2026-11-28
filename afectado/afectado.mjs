@@ -17,17 +17,26 @@ export const TODO_SI = [
   'pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'uv.lock', 'poetry.lock', 'requirements*.txt',
   'package.json', 'pnpm-workspace.yaml', 'pyproject.toml', '.npmrc', '.nvmrc', '.node-version',
   '.python-version', 'tsconfig*.json', '*.config.{js,cjs,mjs,ts,cts,mts}', '.github/**',
-  '**/migrations/**', '**/schema.{sql,prisma,graphql}',
+  '**/migrations/**', '**/schema.{sql,prisma,graphql}', '*.config.json', 'turbo.json', 'nx.json',
+  'Dockerfile*',
 ];
 
 /** Más de esto, todo: un diff así no es «un PR pequeño» y listar rutas no ahorra nada. */
 export const MAX_CAMBIADOS = 1000;
 
-/** Glob a RegExp: `**` cualquier cosa (también «/»), `*` y `?` sin «/», `{a,b}` alternativas. */
+/**
+ * Glob a RegExp: `**` cualquier cosa (también «/»), `*` y `?` sin «/», `{a,b}` alternativas.
+ * Como en .gitignore: sin «/» (salvo uno final) vale a cualquier profundidad, una «/» inicial ancla
+ * a la raíz, y un nombre sin comodines vale también por la carpeta entera (`src` = `src/**`).
+ * `[…]` y `!` no se admiten: fallan, para que un patrón mal entendido no salte un job en silencio.
+ */
 export function globARegExp(glob) {
   let g = glob.trim().replace(/^\.\//, '');
-  // Sin «/» (salvo uno final), a cualquier profundidad, como en .gitignore.
-  if (!g.replace(/\/$/, '').includes('/')) g = `**/${g}`;
+  if (/[[\]!]/.test(g)) throw new Error(`glob no admitido «${glob}»: sin [ ] ni ! (usa {a,b})`);
+  const anclado = g.startsWith('/');
+  g = g.replace(/^\/+/, '');
+  const carpeta = !/[*?{]/.test(g) && !g.endsWith('/');
+  if (!anclado && !g.replace(/\/$/, '').includes('/')) g = `**/${g}`;
   if (g.endsWith('/')) g += '**';
   let re = '';
   let llaves = 0;
@@ -45,7 +54,7 @@ export function globARegExp(glob) {
     else if (c === ',' && llaves) re += '|';
     else re += c.replace(/[.+^$()|[\]\\]/g, '\\$&');
   }
-  return new RegExp(`^${re}$`);
+  return new RegExp(carpeta ? `^${re}(?:/.*)?$` : `^${re}$`);
 }
 
 /** Patrones de una entrada: separados por espacios o líneas; «#» empieza un comentario. */
@@ -77,7 +86,8 @@ const coincide = (ficheros, globs) => {
  *   jobs: Record<string, { corre: boolean, motivo: string }> }}
  */
 export function decidir({ evento, borrador = false, usarBorrador = true, comandos = {}, rutas = {}, todoSi = TODO_SI, cambiados = null }) {
-  const enPr = evento === 'pull_request' || evento === 'pull_request_target';
+  if (evento === 'pull_request_target') throw new Error('ci-comun no admite pull_request_target: el checkout no es el commit de fusión del PR');
+  const enPr = evento === 'pull_request';
   const modo = enPr && borrador && usarBorrador ? 'borrador' : 'completa';
   let todo = true;
   let motivo;
@@ -101,50 +111,72 @@ export function decidir({ evento, borrador = false, usarBorrador = true, comando
   return { modo, todo, motivo, jobs };
 }
 
+/** Sin caracteres de control: un nombre de fichero no puede meter comandos de workflow (`::…`). */
+export const limpio = s => String(s).replace(/[\u0000-\u001f\u007f]/g, '?');
+
 /** El resumen del run: qué corre, qué se salta y por qué. */
 export function resumen(d, cambiados) {
   const filas = JOBS.filter(j => d.jobs[j].motivo !== 'sin comandos')
-    .map(j => `| ${j} | ${d.jobs[j].corre ? 'corre' : '**se salta**'} | ${d.jobs[j].motivo} |`);
+    .map(j => `| ${j} | ${d.jobs[j].corre ? 'corre' : '**se salta**'} | ${limpio(d.jobs[j].motivo)} |`);
   const saltados = JOBS.filter(j => !d.jobs[j].corre && d.jobs[j].motivo !== 'sin comandos');
   return [
     `### ci-comun: ${d.modo === 'borrador' ? 'PR en borrador (solo lo rápido)' : 'CI completa'}${d.todo ? '' : ', solo lo afectado'}`,
     '',
-    d.motivo,
+    limpio(d.motivo),
     '',
     '| Job | | Por qué |', '|---|---|---|', ...filas,
     '',
     saltados.length ? `Se salta: ${saltados.join(', ')}.` : 'No se salta nada.',
     d.modo === 'borrador' ? '\nLa CI completa corre al marcar el PR como listo (ready_for_review), y siempre en main y en la cola.' : '',
-    cambiados?.length && !d.todo ? `\n<details><summary>${cambiados.length} ficheros cambiados</summary>\n\n${cambiados.slice(0, 200).map(f => `- \`${f}\``).join('\n')}${cambiados.length > 200 ? '\n- …' : ''}\n</details>` : '',
+    cambiados?.length && !d.todo ? `\n<details><summary>${cambiados.length} ficheros cambiados</summary>\n\n${cambiados.slice(0, 200).map(f => `- \`${limpio(f)}\``).join('\n')}${cambiados.length > 200 ? '\n- …' : ''}\n</details>` : '',
   ].join('\n');
 }
+
+/** Globs de `rutas` que no casan con ningún fichero del repo ni del diff: erratas o rutas relativas a `directorio`. */
+export function rutasHuerfanas(rutas, ficheros) {
+  const malas = [];
+  for (const [job, globs] of Object.entries(rutas)) {
+    for (const g of globs) if (!ficheros.some(f => globARegExp(g).test(f))) malas.push(`${job}: ${g}`);
+  }
+  return malas;
+}
+
+/** Rutas de git sin comillas (core.quotePath) y separadas por NUL: valen tildes y espacios. */
+const gitRutas = (execFileSync, args) => execFileSync('git', ['-c', 'core.quotePath=false', ...args, '-z'], { encoding: 'utf8', maxBuffer: 64 << 20 })
+  .split('\0').filter(Boolean);
 
 // --- En Actions (AFECTADO_MAIN=1): lee el entorno, calcula el diff y escribe salidas y resumen. ---
 async function main() {
   const { execFileSync } = await import('node:child_process');
   const { appendFileSync } = await import('node:fs');
   const env = process.env;
+  // El código de un fork no corre en un runner propio: dejaría estado (store de pnpm, cachés de uv
+  // y herramientas) que luego reusan main y los despliegues.
+  if (env.FORK === 'true' && env.ENTORNO_RUNNER !== 'github-hosted') throw new Error('ci-comun: un PR de un fork no corre en runners propios (usa runs-on de GitHub hosted)');
   const comandos = Object.fromEntries(JOBS.map(j => [j, env[`CMD_${j.toUpperCase()}`] ?? '']));
+  if (JOBS.every(j => !String(comandos[j]).trim())) throw new Error('ci-comun: ningún comando (lint, tipos, unitarios, build, e2e o comandos)');
+  const rutas = leerRutas(env.RUTAS);
   let cambiados = null;
   let base = '';
-  const enPr = env.EVENTO === 'pull_request' || env.EVENTO === 'pull_request_target';
-  if (enPr) {
+  if (env.EVENTO === 'pull_request') {
     // El checkout de un PR es su commit de fusión: HEAD^1 es la base y el diff, lo que el PR trae.
     try {
       base = execFileSync('git', ['rev-parse', 'HEAD^1'], { encoding: 'utf8' }).trim();
-      cambiados = execFileSync('git', ['diff', '--name-only', '--no-renames', base, 'HEAD'], { encoding: 'utf8', maxBuffer: 64 << 20 })
-        .split('\n').filter(Boolean);
+      cambiados = gitRutas(execFileSync, ['diff', '--name-only', '--no-renames', base, 'HEAD']);
     } catch (e) {
-      console.log(`::warning::No se pudo calcular el diff del PR (${String(e.message).split('\n')[0]}): corre todo`);
+      console.log(`::warning::No se pudo calcular el diff del PR (${limpio(String(e.message).split('\n')[0])}): corre todo`);
       base = '';
     }
+  }
+  if (Object.keys(rutas).length) {
+    const malas = rutasHuerfanas(rutas, [...gitRutas(execFileSync, ['ls-files']), ...(cambiados ?? [])]);
+    if (malas.length) throw new Error(`rutas que no casan con ningún fichero del repo (son desde la raíz del repo, no desde directorio): ${malas.map(limpio).join('; ')}`);
   }
   const todoSi = [...(env.TODO_SI?.trim() ? patrones(env.TODO_SI) : TODO_SI), ...patrones(env.COMPARTIDO)];
   const d = decidir({
     evento: env.EVENTO, borrador: env.BORRADOR === 'true', usarBorrador: env.USAR_BORRADOR !== 'false',
-    comandos, rutas: leerRutas(env.RUTAS), todoSi, cambiados,
+    comandos, rutas, todoSi, cambiados,
   });
-  if (JOBS.every(j => !String(comandos[j]).trim())) throw new Error('ci-comun: ningún comando (lint, tipos, unitarios, build, e2e o comandos)');
   const out = [`modo=${d.modo}`, `todo=${d.todo}`, `base=${d.todo ? '' : base}`, ...JOBS.map(j => `${j}=${d.jobs[j].corre}`)];
   if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, out.join('\n') + '\n');
   const md = resumen(d, cambiados);
@@ -152,4 +184,4 @@ async function main() {
   console.log(md);
 }
 
-if (process.env.AFECTADO_MAIN === '1') main().catch(e => { console.log(`::error::${e.message}`); process.exit(1); });
+if (process.env.AFECTADO_MAIN === '1') main().catch(e => { console.log(`::error::${limpio(e.message)}`); process.exit(1); });
