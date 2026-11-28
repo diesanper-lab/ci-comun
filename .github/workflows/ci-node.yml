@@ -23,6 +23,14 @@ on:
         description: Bajar el Chromium de Playwright sin root (las librerías ya están en el runner)
         type: boolean
         default: false
+      instalar:
+        description: Orden de instalación
+        type: string
+        default: pnpm install --frozen-lockfile
+      entorno:
+        description: Variables para los comandos, una por línea (VAR=valor; sin secretos)
+        type: string
+        default: ""
       directorio:
         description: Carpeta del proyecto dentro del repo
         type: string
@@ -40,19 +48,40 @@ jobs:
       run:
         working-directory: ${{ inputs.directorio }}
     steps:
+      # Temporales y pnpm del job, no del usuario del runner: dos runners de una misma máquina no se pisan
+      # (ENOTEMPTY en ~/setup-pnpm, ficheros fijos en /tmp).
+      - name: Temporales del job
+        run: |
+          d="$RUNNER_TEMP/job-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$d"
+          echo "TMPDIR=$d" >> "$GITHUB_ENV"
+      - name: Variables del proyecto
+        if: inputs.entorno != ''
+        env:
+          ENTORNO: ${{ inputs.entorno }}
+        run: |
+          while IFS= read -r l; do
+            [ -n "$l" ] || continue
+            [[ $l =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { echo "::error::Variable no válida: $l"; exit 1; }
+            echo "$l" >> "$GITHUB_ENV"
+          done <<< "$ENTORNO"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: ${{ inputs.directorio }}/package.json
+          dest: ${{ runner.temp }}/setup-pnpm
       # Sin caché de Actions: cada runner tiene su almacén de pnpm, y un node_modules compilado en
       # otra máquina (otra glibc) no carga (H29 de Eywa, 2026-10-23).
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ inputs.node }}
           package-manager-cache: false
-      - run: pnpm install --frozen-lockfile
+      - name: Instalar
+        env:
+          INSTALAR: ${{ inputs.instalar }}
+        run: bash -c "$INSTALAR"
       - if: inputs.chromium
         run: pnpm exec playwright install chromium
       - name: CI del proyecto
