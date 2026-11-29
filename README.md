@@ -57,6 +57,10 @@ Lo que entra en main pasa siempre la batería completa; lo que se recorta son lo
   cabeza por buena unos segundos antes de que empiece la CI completa, y un run del borrador
   cancelado deja un check en rojo en esa cabeza. Se quita esta limitación cuando la cola de Eywa
   deduplique los checks y espere al run posterior al `ready` (en `ideas.md` de Eywa).
+  **Desde el 2026-11-29** (eywa #447, §131 B) la cola resuelve esto con el *job puerta* de la política
+  de publicación (`resultado`, o `<job del caller> / resultado`): solo cuenta su run más reciente y en
+  SUCCESS. Un proyecto de la cola puede pasar a `borrador: true` **cuando tenga la puerta puesta**.
+  Las ramas de lote de la cola (`eywa/lote-*`, D58) corren siempre la CI completa, aunque su PR esté en borrador.
 - **Caché**, con clave por sistema, glibc, Node y lockfile: el store de pnpm y Chromium por la caché
   de Actions solo en GitHub hosted (`cache: auto`; en un runner propio ya se quedan en la máquina y
   bajarlos costaría más de lo que ahorran), la de uv igual, y `cache-build` (`.next/cache`,
