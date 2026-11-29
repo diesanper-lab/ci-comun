@@ -73,6 +73,7 @@ jobs:
         env:
           EVENTO: ${{ github.event_name }}
           BORRADOR: ${{ github.event.pull_request.draft == true }}
+          RAMA_PR: ${{ github.head_ref }}
           NODE_MODO: ${{ needs.node.outputs.modo }}
           NODE_TODO: ${{ needs.node.outputs.todo }}
           PY_MODO: ${{ needs.python.outputs.modo }}

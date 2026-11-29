@@ -169,6 +169,7 @@ jobs:
           FORK: ${{ github.event.pull_request.head.repo.fork == true }}
           ENTORNO_RUNNER: ${{ runner.environment }}
           BORRADOR: ${{ github.event.pull_request.draft == true }}
+          RAMA_PR: ${{ github.head_ref }}
           USAR_BORRADOR: ${{ inputs.borrador }}
           RUTAS: ${{ inputs.rutas }}
           COMPARTIDO: ${{ inputs.compartido }}
@@ -269,13 +270,18 @@ jobs:
            * @returns {{ modo: 'borrador'|'completa', todo: boolean, motivo: string,
            *   jobs: Record<string, { corre: boolean, motivo: string }> }}
            */
-          export function decidir({ evento, borrador = false, usarBorrador = true, comandos = {}, rutas = {}, todoSi = TODO_SI, cambiados = null }) {
+          /** Ramas de lote de la cola de Eywa (D58): se prueban en un PR en borrador, pero son la prueba de integración. */
+          export const RAMA_LOTE = /^eywa\/lote-/;
+
+          export function decidir({ evento, borrador = false, usarBorrador = true, comandos = {}, rutas = {}, todoSi = TODO_SI, cambiados = null, rama = '' }) {
             if (evento === 'pull_request_target') throw new Error('ci-comun no admite pull_request_target: el checkout no es el commit de fusión del PR');
             const enPr = evento === 'pull_request';
-            const modo = enPr && borrador && usarBorrador ? 'borrador' : 'completa';
+            const lote = enPr && RAMA_LOTE.test(String(rama));
+            const modo = enPr && borrador && usarBorrador && !lote ? 'borrador' : 'completa';
             let todo = true;
             let motivo;
             if (!enPr) motivo = `evento ${evento}: main, la cola o a mano corren siempre todo`;
+            else if (lote) motivo = `rama de lote de la cola de Eywa (${rama}): todo, aunque el PR esté en borrador`;
             else if (cambiados === null) motivo = 'no se pudo calcular el diff del PR: todo, por si acaso';
             else if (!cambiados.length) motivo = 'el PR no cambia ficheros: todo, por si acaso';
             else if (cambiados.length > MAX_CAMBIADOS) motivo = `${cambiados.length} ficheros cambiados (más de ${MAX_CAMBIADOS}): todo`;
@@ -359,7 +365,7 @@ jobs:
             const todoSi = [...(env.TODO_SI?.trim() ? patrones(env.TODO_SI) : TODO_SI), ...patrones(env.COMPARTIDO)];
             const d = decidir({
               evento: env.EVENTO, borrador: env.BORRADOR === 'true', usarBorrador: env.USAR_BORRADOR !== 'false',
-              comandos, rutas, todoSi, cambiados,
+              comandos, rutas, todoSi, cambiados, rama: env.RAMA_PR,
             });
             const out = [`modo=${d.modo}`, `todo=${d.todo}`, `base=${d.todo ? '' : base}`, ...JOBS.map(j => `${j}=${d.jobs[j].corre}`)];
             if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, out.join('\n') + '\n');

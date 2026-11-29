@@ -74,6 +74,22 @@ test('PR en borrador con borrador: false en la entrada: CI completa', () => {
   assert.deepEqual(corre(d), ['lint', 'tipos', 'unitarios', 'build', 'e2e']);
 });
 
+test('rama de lote de la cola de Eywa: todo aunque el PR esté en borrador (D58)', () => {
+  const rutas = leerRutas('e2e: e2e/**');
+  const d = decidir({ evento: 'pull_request', borrador: true, comandos: todos, rutas, cambiados: ['docs/x.md'], rama: 'eywa/lote-abc-1' });
+  assert.equal(d.modo, 'completa');
+  assert.equal(d.todo, true);
+  assert.deepEqual(corre(d), ['lint', 'tipos', 'unitarios', 'build', 'e2e']);
+  assert.match(d.motivo, /lote/);
+});
+
+test('una rama que solo se parece a la de lote sigue en borrador', () => {
+  for (const rama of ['tarea/eywa/lote-x', 'lote-1', 'eywa/lotes']) {
+    const d = decidir({ evento: 'pull_request', borrador: true, comandos: todos, cambiados: ['src/a.ts'], rama });
+    assert.equal(d.modo, 'borrador', rama);
+  }
+});
+
 test('PR listo: un job con rutas solo corre si cambian', () => {
   const rutas = leerRutas('e2e: src/web/** e2e/**  # la web\nbuild: src/**');
   const doc = decidir({ evento: 'pull_request', comandos: todos, rutas, cambiados: ['docs/x.md'] });
