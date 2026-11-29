@@ -82,6 +82,8 @@ jobs:
         run: |
           echo "evento=$EVENTO borrador=$BORRADOR node=$NODE_MODO/$NODE_TODO python=$PY_MODO ($R_NODE, $R_PY)"
           test "$R_NODE" = success && test "$R_PY" = success
-          if [ "$EVENTO" = pull_request ] && [ "$BORRADOR" = true ]; then esperado=borrador; else esperado=completa; fi
+          # Un lote de la cola de Eywa (eywa/lote-*) corre completo aunque esté en borrador.
+          case "$RAMA_PR" in eywa/lote-*) lote=true ;; *) lote=false ;; esac
+          if [ "$EVENTO" = pull_request ] && [ "$BORRADOR" = true ] && [ "$lote" = false ]; then esperado=borrador; else esperado=completa; fi
           test "$NODE_MODO" = "$esperado" && test "$PY_MODO" = "$esperado"
           if [ "$EVENTO" != pull_request ]; then test "$NODE_TODO" = true; fi
