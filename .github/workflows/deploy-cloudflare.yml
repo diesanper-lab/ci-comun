@@ -114,7 +114,9 @@ jobs:
           set -uo pipefail
           corto=${SHA:0:7}
           for _ in $(seq 1 30); do
-            cuerpo=$(curl -fsS --max-time 15 -H 'Cache-Control: no-cache' "$SALUD" 2>/dev/null)
+            # El paso corre con bash -e: sin «|| cuerpo=», el primer error HTTP (Pages o Workers aún
+            # sin servir la versión nueva) mataría el paso sin reintentar.
+            cuerpo=$(curl -fsS --max-time 15 -H 'Cache-Control: no-cache' "$SALUD" 2>/dev/null) || cuerpo=
             case "$cuerpo" in *"$corto"*) echo "Salud con $corto"; exit 0 ;; esac
             sleep 10
           done
